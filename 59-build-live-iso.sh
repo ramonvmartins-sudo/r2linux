@@ -27,6 +27,9 @@ echo "== [2/4] squashfs do sistema completo =="
 # passo (comportamento normal, mesmo de qualquer chroot/container sem
 # fstab). Nao afeta o sistema INSTALADO depois -- o modulo fstab do
 # Calamares gera um fstab novo pro disco de destino na hora da instalacao.
+#
+# Arvore do Gentoo (~600MB) e distfiles tambem ficam de fora: o Surface
+# baixa a arvore na primeira vez que precisar (ensure_gentoo_tree).
 mksquashfs / "$BUILD/airootfs.sfs" \
   -comp zstd -Xcompression-level 19 -b 1M \
   -wildcards \
@@ -34,6 +37,7 @@ mksquashfs / "$BUILD/airootfs.sfs" \
   -e "boot/EFI" "boot/loader" \
   -e "root/r2live-build" \
   -e "etc/fstab" \
+  -e "var/db/repos/gentoo" "var/cache/distfiles" \
   -noappend
 
 echo "== [3/4] imagem EFI (systemd-boot + loader + kernel + initramfs live) =="

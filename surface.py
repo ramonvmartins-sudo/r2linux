@@ -1089,7 +1089,51 @@ def aur_info_exact(name):
     return None
 
 
+GENTOO_GIT_URLS = [
+    "https://anongit.gentoo.org/git/repo/gentoo.git",
+    "https://github.com/gentoo-mirror/gentoo.git",
+]
+_gentoo_tree_checked = None
+
+
+def ensure_gentoo_tree():
+    """A ISO sai sem a arvore do Gentoo (~600MB) pra ficar menor. Na primeira
+    vez que algo precisa dela, clona raso (so o snapshot atual, igual ao
+    58-sync-gentoo-tree-inner.sh). Devolve True se a arvore existe no fim."""
+    global _gentoo_tree_checked
+    if _gentoo_tree_checked is not None:
+        return _gentoo_tree_checked
+    if os.path.isdir(f"{GENTOO_TREE}/profiles"):
+        _gentoo_tree_checked = True
+        return True
+    if os.geteuid() != 0:
+        print("  aviso: arvore do Gentoo ainda nao baixada; rode 'sudo surface update' "
+              "uma vez pra baixar (~600MB)", file=sys.stderr)
+        _gentoo_tree_checked = False
+        return False
+    print("Arvore do Gentoo ainda nao existe neste sistema -- baixando (~600MB, uma vez so)...")
+    tmp = f"{GENTOO_TREE}.novo"
+    os.makedirs(os.path.dirname(GENTOO_TREE), exist_ok=True)
+    for url in GENTOO_GIT_URLS:
+        shutil.rmtree(tmp, ignore_errors=True)
+        r = subprocess.run(["git", "clone", "--depth", "1", url, tmp])
+        if r.returncode == 0 and os.path.isdir(f"{tmp}/profiles"):
+            if os.path.lexists(GENTOO_TREE):
+                shutil.rmtree(GENTOO_TREE, ignore_errors=True)
+            os.rename(tmp, GENTOO_TREE)
+            print("  arvore do Gentoo pronta.")
+            _gentoo_tree_checked = True
+            return True
+        print(f"  falhou em {url}, tentando o proximo...")
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("  erro: nao consegui baixar a arvore do Gentoo (sem internet?). "
+          "Pacotes do Gentoo ficam indisponiveis ate rodar 'sudo surface update'.", file=sys.stderr)
+    _gentoo_tree_checked = False
+    return False
+
+
 def gentoo_search(term, limit=15):
+    ensure_gentoo_tree()
     term_low = term.lower()
     hits = []
     for path in glob.glob(f"{GENTOO_TREE}/*/*"):
@@ -1129,6 +1173,7 @@ def gentoo_find_exact(name, case_insensitive=False):
     pacotes registrados retroativamente da base LFS/BLFS, cujo nome
     pode diferir so na capitalizacao do nome real no Gentoo (ex:
     'libx11' aqui vs 'libX11' la)."""
+    ensure_gentoo_tree()
     if "/" in name:
         category, pkgname = name.split("/", 1)
         pkgdir = f"{GENTOO_TREE}/{category}/{pkgname}"
@@ -1369,7 +1414,9 @@ def clean():
 
 
 def update(pkgname=None, sync_tree=True):
-    if sync_tree:
+    if sync_tree and not os.path.isdir(f"{GENTOO_TREE}/profiles"):
+        ensure_gentoo_tree()  # recem-clonada = ja atualizada, nao precisa de pull
+    elif sync_tree:
         print("Sincronizando arvore do Gentoo...")
         # BUG REAL encontrado 2026-11-07 (disco real do usuario): git se
         # recusa a mexer no repo com "detected dubious ownership" sempre

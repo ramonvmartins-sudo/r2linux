@@ -7,7 +7,8 @@ Distribuição Linux híbrida: base construída à mão no estilo Linux From Scr
 | Arquivo | O que é |
 |---|---|
 | `01-…` a `58-…` | Scripts da construção, na ordem em que rodaram. `*-inner.sh` roda dentro do chroot; o par sem `-inner` monta o chroot e chama o de dentro. |
-| `59-build-live-iso.sh` | Gera a ISO live (initramfs `r2live`, squashfs zstd, imagem EFI com systemd-boot). |
+| `60-slim-iso.sh` | Emagrece a árvore antes da ISO: tira o driver NVIDIA (instalado depois pelo `driver-assistant`), documentação e idiomas além de português e inglês. Roda antes do 59. |
+| `59-build-live-iso.sh` | Gera a ISO live (initramfs `r2live`, squashfs zstd, imagem EFI com systemd-boot). Sem a árvore do Gentoo: o Surface baixa no primeiro uso. |
 | `surface.py` / `surface-gui` | **Surface**: gerenciador de pacotes que unifica `pacman`/AUR e `emerge`, com busca, máscara (`/etc/surface/package.mask`) e registro próprio. |
 | `excalibur` / `excalibur-gui` | **Excalibur**: instalador (terminal e GTK4). Particionamento, LUKS opcional e reaproveitamento de `/home` e usuário existentes. |
 | `hw-assistant.sh` | Levantamento de hardware e firmware faltando (`scan` / `fix`). |
