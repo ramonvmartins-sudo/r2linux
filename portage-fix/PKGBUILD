@@ -1,0 +1,32 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+pkgname=portage
+pkgver=3.0.77
+pkgrel=4
+pkgdesc="package management and distribution system for Gentoo (patchado pro R2 Linux: EPREFIX vazio + GLOBAL_CONFIG_PATH absoluto -- o wheel generico do PyPI assume EPREFIX=sys.prefix=/usr, causando 'double prefix' QA abort em qualquer ebuild real; GLOBAL_CONFIG_PATH e relativo a EPREFIX nesse tipo de instalacao, precisa ficar absoluto quando EPREFIX fica vazio)"
+arch=(any)
+url=https://wiki.gentoo.org/wiki/Project:Portage
+depends=(python)
+makedepends=(python-installer)
+license=(GPL2)
+_py=py3
+source=("https://files.pythonhosted.org/packages/$_py/${pkgname::1}/$pkgname/${pkgname//-/_}-$pkgver-$_py-none-any.whl")
+sha256sums=('8e21cd1fd93ebfd713859217e17df0fd5e50872fda76bb3bd4c37eebc1e16f14')
+
+package() {
+	cd "$srcdir" || return 1
+	python -m installer --destdir="$pkgdir" ./*.whl
+	# EPREFIX vazio: evita o "double prefix" QA abort (os helpers internos
+	# do portage prepend EPREFIX automaticamente nos caminhos de instalacao
+	# de qualquer ebuild; com EPREFIX=/usr, /usr/bin do ebuild virava
+	# /usr/usr/bin). NAO toca installation.TYPE (continua MODULE, que e o
+	# que faz PORTAGE_BASE_PATH/PORTAGE_BIN_PATH apontarem pro
+	# /usr/lib/portage/bin real ja instalado neste sistema).
+	local const
+	const=$(find "$pkgdir" -path '*/site-packages/portage/const.py')
+	sed -i 's/EPREFIX = __import__("sys").prefix/EPREFIX = ""/' "$const"
+	# GLOBAL_CONFIG_PATH (tipo MODULE) e relativo de proposito, esperando
+	# que EPREFIX forneca o "/usr" na hora de montar o caminho real
+	# (EPREFIX + GLOBAL_CONFIG_PATH). Com EPREFIX vazio isso quebra a
+	# leitura de make.globals -- precisa virar absoluto.
+	sed -i 's#GLOBAL_CONFIG_PATH = "/share/portage/config"#GLOBAL_CONFIG_PATH = "/usr/share/portage/config"#' "$const"
+}

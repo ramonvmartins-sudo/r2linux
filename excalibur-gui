@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""
+excalibur-gui: interface grafica pro instalador excalibur do R2 Linux.
+
+Nao reimplementa a logica de particionamento/criptografia/bootloader --
+isso mora so no script bash /usr/local/sbin/excalibur (fonte unica da
+verdade). Essa GUI so coleta as mesmas respostas que o excalibur pede no
+terminal, via widgets, e "digita" elas pro processo real atraves de um
+pty (biblioteca pexpect) -- a saida ao vivo do processo aparece na tela
+de progresso. Senhas (usuario, root, LUKS) ficam so em memoria, nunca em
+disco nem em log.
+"""
+import json
+import re
+import subprocess
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
+
+import pexpect  # noqa: E402
+
+
+def list_disks():
+    r = subprocess.run(
+        ["lsblk", "-d", "-J", "-o", "NAME,SIZE,MODEL,TYPE"],
+        capture_output=True, text=True,
+    )
+    data = json.loads(r.stdout or "{}")
+    return [d for d in data.get("blockdevices", []) if d.get("type") == "disk"]
+
+
+def list_partitions():
+    r = subprocess.run(
+        ["lsblk", "-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS,TYPE"],
+        capture_output=True, text=True,
+    )
+    data = json.loads(r.stdout or "{}")
+    out = []
+    for dev in data.get("blockdevices", []):
+        for child in dev.get("children", []) or []:
+            if child.get("type") == "part":
+                out.append(child)
+    return out
+
+
+class ExcaliburWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Instalador do R2 Linux", default_width=640, default_height=560)
+
+        self.answers = []  # lista de (texto_esperado, resposta_a_enviar)
+        self.state = {}
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        toolbar.add_top_bar(header)
+        self.set_content(toolbar)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        toolbar.set_content(self.stack)
+
+        self._build_page_welcome()
+        self._build_page_disk()
+        self._build_page_partmode()
+        self._build_page_automatic()
+        self._build_page_guided()
+        self._build_page_luks_pass()
+        self._build_page_user()
+        self._build_page_summary()
+        self._build_page_progress()
+
+        self.stack.set_visible_child_name("welcome")
+
+    # ---------- paginas ----------
+
+    def _page_box(self, name, title):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16,
+                       margin_top=32, margin_bottom=32, margin_start=32, margin_end=32)
+        lbl = Gtk.Label(label=f"<b><big>{title}</big></b>", use_markup=True, xalign=0)
+        box.append(lbl)
+        scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroller.set_child(box)
+        self.stack.add_named(scroller, name)
+        return box
+
+    def _nav_row(self, box, back_name=None, next_cb=None, next_label="Continuar"):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=16)
+        row.set_halign(Gtk.Align.END)
+        if back_name:
+            b = Gtk.Button(label="Voltar")
+            b.connect("clicked", lambda _b: self.stack.set_visible_child_name(back_name))
+            row.append(b)
+        if next_cb:
+            n = Gtk.Button(label=next_label, css_classes=["suggested-action"])
+            n.connect("clicked", next_cb)
+            row.append(n)
+        box.append(row)
+        return row
+
+    def _build_page_welcome(self):
+        box = self._page_box("welcome", "Instalador do R2 Linux")
+        box.append(Gtk.Label(
+            label="Esse assistente vai particionar um disco, copiar o sistema e configurar "
+                  "o boot. Os mesmos passos do excalibur de terminal, com uma tela em vez de perguntas.",
+            wrap=True, xalign=0))
+        self._nav_row(box, next_cb=lambda _b: self.stack.set_visible_child_name("disk"))
+
+    def _build_page_disk(self):
+        box = self._page_box("disk", "Disco de destino")
+        self.disk_list = Gtk.ListBox(css_classes=["boxed-list"])
+        disk_scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                            max_content_height=240, propagate_natural_height=True)
+        disk_scroller.set_child(self.disk_list)
+        box.append(disk_scroller)
+        self._refresh_disks()
+        self._nav_row(box, back_name="welcome", next_cb=self._on_disk_next)
+
+    def _refresh_disks(self):
+        child = self.disk_list.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.disk_list.remove(child)
+            child = nxt
+        self._disks = list_disks()
+        for d in self._disks:
+            row = Adw.ActionRow(title=f"/dev/{d['name']}", subtitle=f"{d.get('size', '?')} -- {d.get('model') or 'sem modelo'}")
+            self.disk_list.append(row)
+        if self._disks:
+            self.disk_list.select_row(self.disk_list.get_row_at_index(0))
+
+    def _on_disk_next(self, _btn):
+        row = self.disk_list.get_selected_row()
+        if row is None:
+            self._error("Escolha um disco.")
+            return
+        idx = row.get_index()
+        self.state["diskname"] = self._disks[idx]["name"]
+        self.stack.set_visible_child_name("partmode")
+
+    def _build_page_partmode(self):
+        box = self._page_box("partmode", "Como particionar?")
+        self.radio_auto = Gtk.CheckButton(label="Automático -- apaga o disco inteiro (ESP 1GiB + raiz com o resto)")
+        self.radio_guided = Gtk.CheckButton(label="Guiado -- escolho os tamanhos, /home opcional, cripto, dual-boot")
+        self.radio_guided.set_group(self.radio_auto)
+        self.radio_auto.set_active(True)
+        box.append(self.radio_auto)
+        box.append(self.radio_guided)
+        self._nav_row(box, back_name="disk", next_cb=self._on_partmode_next)
+
+    def _on_partmode_next(self, _btn):
+        if self.radio_auto.get_active():
+            self.state["partmode"] = "1"
+            self.stack.set_visible_child_name("automatic")
+        else:
+            self.state["partmode"] = "2"
+            self.stack.set_visible_child_name("guided")
+
+    def _build_page_automatic(self):
+        box = self._page_box("automatic", "Layout automático")
+        box.append(Gtk.Label(
+            label=f"TUDO no disco escolhido será apagado, sem volta.",
+            wrap=True, xalign=0, css_classes=["warning"]))
+        self.auto_confirm = Gtk.Entry(placeholder_text="Digite APAGAR para confirmar")
+        box.append(self.auto_confirm)
+        self.auto_encrypt = Gtk.CheckButton(label="Criptografar a raiz com LUKS")
+        box.append(self.auto_encrypt)
+        auto_fs_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        auto_fs_row.append(Gtk.Label(label="Filesystem da raiz:"))
+        self.auto_fs = Gtk.DropDown(model=Gtk.StringList.new(["ext4", "ext3", "ext2"]))
+        auto_fs_row.append(self.auto_fs)
+        box.append(auto_fs_row)
+        self._nav_row(box, back_name="partmode", next_cb=self._on_automatic_next)
+
+    def _on_automatic_next(self, _btn):
+        if self.auto_confirm.get_text() != "APAGAR":
+            self._error("Digite exatamente APAGAR pra confirmar.")
+            return
+        self.state["confirm_apagar"] = "APAGAR"
+        self.state["encrypt_root"] = "s" if self.auto_encrypt.get_active() else "N"
+        self.state["fs_root"] = self.auto_fs.get_selected_item().get_string()
+        self.state["want_home"] = None  # layout automatico nao tem /home separado
+        self.state["esp_mode"] = "1"
+        self.state["install_bootloader"] = "s"
+        self._goto_luks_or_user()
+
+    def _build_page_guided(self):
+        box = self._page_box("guided", "Particionamento guiado")
+
+        box.append(Gtk.Label(label="Tamanho da raiz /:", xalign=0))
+        root_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.root_size = Gtk.Entry(placeholder_text="ex: 30G", hexpand=True)
+        self.root_resto = Gtk.CheckButton(label="usar o resto do espaço livre")
+        self.root_resto.connect("toggled", lambda b: self.root_size.set_sensitive(not b.get_active()))
+        root_row.append(self.root_size)
+        root_row.append(self.root_resto)
+        box.append(root_row)
+
+        self.guided_encrypt_root = Gtk.CheckButton(label="Criptografar a raiz com LUKS")
+        box.append(self.guided_encrypt_root)
+
+        fs_root_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        fs_root_row.append(Gtk.Label(label="Filesystem da raiz:"))
+        self.root_fs = Gtk.DropDown(model=Gtk.StringList.new(["ext4", "ext3", "ext2"]))
+        fs_root_row.append(self.root_fs)
+        box.append(fs_root_row)
+
+        self.want_home = Gtk.CheckButton(label="Quero uma partição /home separada")
+        self.want_home.connect("toggled", self._on_want_home_toggled)
+        box.append(self.want_home)
+
+        self.home_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=24)
+        self.home_box.set_visible(False)
+        box.append(self.home_box)
+
+        self.home_new = Gtk.CheckButton(label="Criar partição /home nova")
+        self.home_existing = Gtk.CheckButton(label="Reaproveitar partição existente")
+        self.home_existing.set_group(self.home_new)
+        self.home_new.set_active(True)
+        self.home_new.connect("toggled", self._on_home_mode_toggled)
+        self.home_box.append(self.home_new)
+        self.home_box.append(self.home_existing)
+
+        home_new_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.home_size = Gtk.Entry(placeholder_text="ex: 50G", hexpand=True)
+        self.home_resto = Gtk.CheckButton(label="usar o resto")
+        self.home_resto.connect("toggled", lambda b: self.home_size.set_sensitive(not b.get_active()))
+        home_new_row.append(self.home_size)
+        home_new_row.append(self.home_resto)
+        self.home_box.append(home_new_row)
+        self.guided_encrypt_home = Gtk.CheckButton(label="Criptografar o /home novo com LUKS")
+        self.home_box.append(self.guided_encrypt_home)
+
+        self.home_existing_list = Gtk.ListBox(css_classes=["boxed-list"])
+        home_existing_scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                                      max_content_height=200, propagate_natural_height=True)
+        home_existing_scroller.set_child(self.home_existing_list)
+        home_existing_scroller.set_visible(False)
+        self.home_existing_scroller = home_existing_scroller
+        self.home_box.append(home_existing_scroller)
+        self.home_existing_format = Gtk.CheckButton(label="Formatar (apaga o conteúdo atual)")
+        self.home_existing_format.set_visible(False)
+        self.home_existing_format.connect("toggled", self._on_home_format_toggled)
+        self.home_box.append(self.home_existing_format)
+
+        fs_home_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        fs_home_row.append(Gtk.Label(label="Filesystem do /home:"))
+        self.home_fs = Gtk.DropDown(model=Gtk.StringList.new(["ext4", "ext3", "ext2"]))
+        fs_home_row.append(self.home_fs)
+        self.home_box.append(fs_home_row)
+        self.home_fs_row = fs_home_row
+        # home_new e o radio ativo por padrao (ver set_active abaixo) -- o
+        # fs do /home so fica escondido quando "existente" for escolhido
+        # (e so reaparece se marcar "Formatar" nesse modo).
+        self.home_fs_row.set_visible(True)
+
+        box.append(Gtk.Separator())
+        box.append(Gtk.Label(label="Partição EFI (ESP) pro boot:", xalign=0))
+        self.esp_new = Gtk.CheckButton(label="Nova (1GiB)")
+        self.esp_existing = Gtk.CheckButton(label="Reaproveitar ESP existente (dual-boot)")
+        self.esp_existing.set_group(self.esp_new)
+        self.esp_new.set_active(True)
+        self.esp_new.connect("toggled", self._on_esp_mode_toggled)
+        box.append(self.esp_new)
+        box.append(self.esp_existing)
+
+        self.esp_existing_list = Gtk.ListBox(css_classes=["boxed-list"])
+        esp_existing_scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                                     max_content_height=200, propagate_natural_height=True)
+        esp_existing_scroller.set_child(self.esp_existing_list)
+        esp_existing_scroller.set_visible(False)
+        self.esp_existing_scroller = esp_existing_scroller
+        box.append(esp_existing_scroller)
+
+        self.install_bootloader_check = Gtk.CheckButton(label="Instalar o bootloader agora (systemd-boot)", active=True)
+        box.append(self.install_bootloader_check)
+
+        self._nav_row(box, back_name="partmode", next_cb=self._on_guided_next)
+
+    def _on_want_home_toggled(self, btn):
+        self.home_box.set_visible(btn.get_active())
+
+    def _on_home_mode_toggled(self, btn):
+        is_new = btn.get_active()
+        self.home_existing_scroller.set_visible(not is_new)
+        self.home_existing_format.set_visible(not is_new)
+        # home nova sempre formata (fs sempre relevante); home existente so
+        # formata se a caixa "Formatar" estiver marcada -- ver _on_home_format_toggled.
+        self.home_fs_row.set_visible(is_new or self.home_existing_format.get_active())
+        if not is_new:
+            self._refresh_partitions(self.home_existing_list)
+
+    def _on_home_format_toggled(self, btn):
+        self.home_fs_row.set_visible(self.home_new.get_active() or btn.get_active())
+
+    def _on_esp_mode_toggled(self, btn):
+        is_new = btn.get_active()
+        self.install_bootloader_check.set_visible(is_new)
+        self.esp_existing_scroller.set_visible(not is_new)
+        if not is_new:
+            self._refresh_partitions(self.esp_existing_list)
+
+    def _refresh_partitions(self, listbox):
+        child = listbox.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            listbox.remove(child)
+            child = nxt
+        parts = list_partitions()
+        listbox._parts = parts
+        for p in parts:
+            mp = ",".join(p.get("mountpoints") or []) if p.get("mountpoints") else ""
+            row = Adw.ActionRow(title=f"/dev/{p['name']}", subtitle=f"{p.get('size','?')} {p.get('fstype') or ''} {mp}")
+            listbox.append(row)
+        if parts:
+            listbox.select_row(listbox.get_row_at_index(0))
+
+    def _on_guided_next(self, _btn):
+        s = self.state
+        s["root_size_in"] = "resto" if self.root_resto.get_active() else self.root_size.get_text()
+        if not s["root_size_in"]:
+            self._error("Informe o tamanho da raiz.")
+            return
+        s["encrypt_root"] = "s" if self.guided_encrypt_root.get_active() else "N"
+        s["fs_root"] = self.root_fs.get_selected_item().get_string()
+
+        if self.want_home.get_active():
+            s["want_home"] = "s"
+            if self.home_existing.get_active():
+                s["home_choice"] = "existente"
+                row = self.home_existing_list.get_selected_row()
+                if row is None:
+                    self._error("Escolha a partição existente pro /home.")
+                    return
+                s["home_part"] = self.home_existing_list._parts[row.get_index()]["name"]
+                s["home_fmt"] = "formatar" if self.home_existing_format.get_active() else "manter"
+                if s["home_fmt"] == "formatar":
+                    s["fs_home"] = self.home_fs.get_selected_item().get_string()
+            else:
+                s["home_choice"] = "nova"
+                s["home_size_in"] = "resto" if self.home_resto.get_active() else self.home_size.get_text()
+                if not s["home_size_in"]:
+                    self._error("Informe o tamanho do /home.")
+                    return
+                if s["root_size_in"] == "resto" and s["home_size_in"] == "resto":
+                    self._error("Raiz e /home não podem os dois usar 'resto'.")
+                    return
+                s["encrypt_home"] = "s" if self.guided_encrypt_home.get_active() else "N"
+                s["fs_home"] = self.home_fs.get_selected_item().get_string()
+        else:
+            s["want_home"] = None
+
+        if self.esp_existing.get_active():
+            s["esp_mode"] = "2"
+            row = self.esp_existing_list.get_selected_row()
+            if row is None:
+                self._error("Escolha a partição da ESP existente.")
+                return
+            s["esp_part"] = self.esp_existing_list._parts[row.get_index()]["name"]
+        else:
+            s["esp_mode"] = "1"
+            s["install_bootloader"] = "s" if self.install_bootloader_check.get_active() else "n"
+
+        self._goto_luks_or_user()
+
+    def _goto_luks_or_user(self):
+        need_luks = self.state.get("encrypt_root") == "s" or self.state.get("encrypt_home") == "s"
+        if need_luks:
+            self.stack.set_visible_child_name("luks_pass")
+        else:
+            self.stack.set_visible_child_name("user")
+
+    def _build_page_luks_pass(self):
+        box = self._page_box("luks_pass", "Senha de criptografia (LUKS)")
+        box.append(Gtk.Label(
+            label="Essa senha vai ser pedida toda vez que o computador ligar, pra desbloquear o disco.",
+            wrap=True, xalign=0))
+        self.luks_pass1 = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Senha")
+        self.luks_pass2 = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Confirme a senha")
+        box.append(self.luks_pass1)
+        box.append(self.luks_pass2)
+        self._nav_row(box, back_name="guided", next_cb=self._on_luks_pass_next)
+
+    def _on_luks_pass_next(self, _btn):
+        p1, p2 = self.luks_pass1.get_text(), self.luks_pass2.get_text()
+        if not p1 or p1 != p2:
+            self._error("As senhas não coincidem (ou estão vazias).")
+            return
+        self.state["luks_pass"] = p1
+        self.stack.set_visible_child_name("user")
+
+    def _build_page_user(self):
+        box = self._page_box("user", "Usuario do sistema")
+        box.append(Gtk.Label(
+            label="Se a instalação reaproveitar dados de um /home existente, o instalador "
+                  "pode encontrar um usuário antigo dono daqueles arquivos e vai perguntar, "
+                  "durante a instalação, se quer reaproveitar esse usuário em vez do nome "
+                  "digitado abaixo (evita deixar os dados antigos órfãos).",
+            wrap=True, xalign=0, css_classes=["dim-label"]))
+        self.username = Gtk.Entry(placeholder_text="nome de usuário")
+        self.userpass1 = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Senha do usuário")
+        self.userpass2 = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Confirme a senha do usuário")
+        self.rootpass1 = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Senha do root")
+        self.rootpass2 = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Confirme a senha do root")
+        for w in (self.username, self.userpass1, self.userpass2, Gtk.Separator(), self.rootpass1, self.rootpass2):
+            box.append(w)
+        self._nav_row(box, back_name="guided", next_cb=self._on_user_next)
+
+    def _on_user_next(self, _btn):
+        s = self.state
+        s["newuser"] = self.username.get_text().strip()
+        if not s["newuser"]:
+            self._error("Informe o nome de usuário.")
+            return
+        if self.userpass1.get_text() != self.userpass2.get_text() or not self.userpass1.get_text():
+            self._error("Senhas do usuário não coincidem.")
+            return
+        if self.rootpass1.get_text() != self.rootpass2.get_text() or not self.rootpass1.get_text():
+            self._error("Senhas do root não coincidem.")
+            return
+        s["userpass"] = self.userpass1.get_text()
+        s["rootpass"] = self.rootpass1.get_text()
+        self._fill_summary()
+        self.stack.set_visible_child_name("summary")
+
+    def _build_page_summary(self):
+        box = self._page_box("summary", "Confirmar e instalar")
+        self.summary_label = Gtk.Label(wrap=True, xalign=0, use_markup=True)
+        box.append(self.summary_label)
+        self._nav_row(box, back_name="user", next_cb=self._on_start_install, next_label="Instalar")
+
+    def _fill_summary(self):
+        s = self.state
+        lines = [f"Disco: <b>/dev/{s['diskname']}</b>"]
+        if s["partmode"] == "1":
+            lines.append("Layout: automático (apaga tudo)")
+            lines.append(f"Raiz: {s['fs_root']}, criptografada: {'sim' if s.get('encrypt_root')=='s' else 'nao'}")
+        else:
+            lines.append(f"Raiz: {s['root_size_in']}, {s['fs_root']}, criptografada: {'sim' if s.get('encrypt_root')=='s' else 'nao'}")
+            if s.get("want_home"):
+                if s["home_choice"] == "existente":
+                    fs_note = f", vai formatar como {s['fs_home']}" if s["home_fmt"] == "formatar" else ""
+                    lines.append(f"/home: partição existente /dev/{s['home_part']} ({s['home_fmt']}{fs_note})")
+                else:
+                    lines.append(f"/home: nova, {s['home_size_in']}, {s['fs_home']}, criptografada: {'sim' if s.get('encrypt_home')=='s' else 'nao'}")
+            if s["esp_mode"] == "2":
+                lines.append(f"ESP: existente /dev/{s['esp_part']} (dual-boot, sem reinstalar bootloader)")
+            else:
+                lines.append(f"ESP: nova -- instalar bootloader: {'sim' if s.get('install_bootloader')=='s' else 'nao'}")
+        lines.append(f"Usuário: {s['newuser']}")
+        lines.append("\n<b>!! Isso vai alterar partições de disco de verdade. Confira antes de continuar. !!</b>")
+        self.summary_label.set_markup("\n".join(lines))
+
+    def _build_page_progress(self):
+        box = self._page_box("progress", "Instalando...")
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        self.log_view = Gtk.TextView(editable=False, monospace=True)
+        self.log_buffer = self.log_view.get_buffer()
+        scroller.set_child(self.log_view)
+        box.append(scroller)
+        self.progress_status = Gtk.Label(label="Iniciando...", xalign=0)
+        box.append(self.progress_status)
+        self.done_row = self._nav_row(box, next_cb=self._on_reboot, next_label="Reiniciar")
+        self.done_row.set_visible(False)
+
+    def _append_log(self, text):
+        end = self.log_buffer.get_end_iter()
+        self.log_buffer.insert(end, text)
+        self.log_view.scroll_to_iter(self.log_buffer.get_end_iter(), 0.0, False, 0, 0)
+
+    def _error(self, text):
+        dialog = Adw.AlertDialog(heading="Erro", body=text)
+        dialog.add_response("ok", "OK")
+        dialog.present(self)
+
+    # ---------- execucao via pexpect ----------
+
+    def _build_answer_sequence(self):
+        s = self.state
+        seq = [
+            ("Disco de destino", s["diskname"]),
+            ("Escolha ", s["partmode"]),
+        ]
+        reuse_flow = False
+        if s["partmode"] == "1":
+            seq.append(("Digite exatamente APAGAR", s["confirm_apagar"]))
+            seq.append(("LUKS", s["encrypt_root"]))
+            seq.append(("Filesystem pra", s["fs_root"]))
+        else:
+            seq.append(("toda a sobra", s["root_size_in"]))
+            seq.append(("LUKS", s["encrypt_root"]))
+            seq.append(("Filesystem pra", s["fs_root"]))
+            seq.append(("home separada", "s" if s.get("want_home") else "N"))
+            if s.get("want_home"):
+                if s["home_choice"] == "existente":
+                    seq.append(("existente/nova", "existente"))
+                    seq.append(("SEM /dev/", s["home_part"]))
+                    seq.append(("manter os dados existentes", s["home_fmt"]))
+                    if s["home_fmt"] == "formatar":
+                        seq.append(("Digite APAGAR", "APAGAR"))
+                        seq.append(("Filesystem pra", s["fs_home"]))
+                    else:
+                        # mantendo dados -- o excalibur vai escanear o /home
+                        # montado e, se achar pastas de usuarios antigos,
+                        # perguntar se quer reaproveitar um deles. Isso so e
+                        # conhecido em tempo real (depende do que estiver na
+                        # particao), nao da pra decidir aqui na tela de
+                        # configuracao -- ver _run_excalibur/_ask_reuse_user.
+                        reuse_flow = True
+                else:
+                    seq.append(("existente/nova", "nova"))
+                    seq.append(("/home nova", s["home_size_in"]))
+                    seq.append(("/home com LUKS", s["encrypt_home"]))
+                    seq.append(("Filesystem pra", s["fs_home"]))
+            seq.append(("Escolha ", s["esp_mode"]))
+            if s["esp_mode"] == "2":
+                seq.append(("SEM /dev/", s["esp_part"]))
+            else:
+                seq.append(("systemd-boot", s["install_bootloader"]))
+
+        if s.get("encrypt_root") == "s":
+            seq += [("Are you sure", "YES"), ("Enter passphrase", s["luks_pass"]),
+                    ("Verify passphrase", s["luks_pass"]), ("Enter passphrase", s["luks_pass"])]
+        if s.get("encrypt_home") == "s":
+            seq += [("Are you sure", "YES"), ("Enter passphrase", s["luks_pass"]),
+                    ("Verify passphrase", s["luks_pass"]), ("Enter passphrase", s["luks_pass"])]
+
+        if reuse_flow:
+            seq.append(("REUSE_USER_OR_USERNAME", None))
+        else:
+            seq.append(("Nome de usuario", s["newuser"]))
+        seq += [("New password", s["userpass"]), ("Retype new password", s["userpass"])]
+        seq += [("New password", s["rootpass"]), ("Retype new password", s["rootpass"])]
+        return seq
+
+    def _ask_reuse_user(self, candidates):
+        """Bloqueia a thread de instalacao (NAO a UI) e pergunta, via dialogo,
+        qual usuario antigo reaproveitar -- a lista de candidatos so existe
+        porque o excalibur acabou de escanear o /home montado de verdade,
+        entao nao da pra pre-construir essa pergunta na tela de configuracao.
+        GTK so pode ser tocado na thread principal, por isso o dialogo nasce
+        via GLib.idle_add e a resposta volta por um threading.Event."""
+        result = {"choice": ""}
+        event = threading.Event()
+
+        def build_dialog():
+            dialog = Adw.AlertDialog(
+                heading="Reaproveitar usuário existente?",
+                body="Foram encontradas pastas de usuários antigos em /home. Reaproveitar "
+                     "o dono de uma delas evita deixar os arquivos órfãos (o mesmo problema "
+                     "que já apagou dados reais num teste anterior do excalibur).")
+            dialog.add_response("skip", "Nenhum -- criar usuário novo")
+            for name in candidates:
+                dialog.add_response(name, f"Reaproveitar \"{name}\"")
+            dialog.set_default_response("skip")
+            dialog.set_close_response("skip")
+
+            def on_response(_d, response):
+                result["choice"] = "" if response == "skip" else response
+                event.set()
+
+            dialog.connect("response", on_response)
+            dialog.present(self)
+
+        GLib.idle_add(build_dialog)
+        event.wait()
+        return result["choice"]
+
+    def _on_start_install(self, _btn):
+        self.stack.set_visible_child_name("progress")
+        thread = threading.Thread(target=self._run_excalibur, daemon=True)
+        thread.start()
+
+    def _run_excalibur(self):
+        seq = self._build_answer_sequence()
+        try:
+            # pkexec so na hora de rodar o excalibur de verdade (nao o processo
+            # inteiro da GUI) -- se a elevacao falhar, aparece no log em vez de
+            # sumir sem nenhum feedback visivel (era assim antes: a GUI inteira
+            # exigia pkexec pra sequer abrir a janela, e qualquer falha de
+            # autenticacao fazia o processo morrer antes de desenhar qualquer
+            # coisa na tela -- bug real, "a GUI nao abre" sem mensagem nenhuma).
+            child = pexpect.spawn("pkexec", ["/usr/local/sbin/excalibur"], encoding="utf-8", timeout=600, dimensions=(200, 200))
+
+            def on_output(data):
+                GLib.idle_add(self._append_log, data)
+
+            child.logfile_read = _CallbackWriter(on_output)
+
+            for expected, answer in seq:
+                if expected == "REUSE_USER_OR_USERNAME":
+                    # duas saidas possiveis aqui: o excalibur achou pastas de
+                    # usuario antigo em /home e pergunta se quer reaproveitar
+                    # uma, OU nao achou nenhuma e pula direto pro prompt
+                    # normal de nome de usuario.
+                    idx = child.expect([
+                        r"criar um usuario novo sem vinculo com elas: ",
+                        r"Nome de usuario pro sistema instalado: ",
+                    ])
+                    if idx == 0:
+                        candidates = re.findall(r"^  (\S+)  \(UID", child.before, re.MULTILINE)
+                        choice = self._ask_reuse_user(candidates) if candidates else ""
+                        child.sendline(choice)
+                        if choice:
+                            self.state["newuser"] = choice
+                            continue  # usuario reaproveitado -- excalibur nao pergunta o nome
+                        child.expect(r"Nome de usuario pro sistema instalado: ")
+                    child.sendline(self.state["newuser"])
+                    continue
+                child.expect(expected)
+                child.sendline(answer)
+
+            child.expect(pexpect.EOF)
+            child.close()
+            ok = child.exitstatus == 0
+        except Exception as exc:  # noqa: BLE001
+            GLib.idle_add(self._append_log, f"\n\nERRO: {exc}\n")
+            ok = False
+
+        GLib.idle_add(self._install_finished, ok)
+
+    def _install_finished(self, ok):
+        self.progress_status.set_label("Instalação concluída -- pode reiniciar." if ok else "Falhou -- veja o log acima.")
+        self.done_row.set_visible(ok)
+
+    def _on_reboot(self, _btn):
+        subprocess.Popen(["systemctl", "reboot"])
+
+
+class _CallbackWriter:
+    """pexpect espera um objeto tipo-arquivo em logfile_read; redireciona
+    cada pedaco de saida lido pro callback em vez de escrever num arquivo."""
+
+    def __init__(self, callback):
+        self.callback = callback
+
+    def write(self, data):
+        if data:
+            self.callback(data)
+
+    def flush(self):
+        pass
+
+
+class ExcaliburApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="org.r2linux.ExcaliburGui")
+
+    def do_activate(self):
+        win = ExcaliburWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    import sys
+
+    # a janela abre sempre, sem precisar de root -- so a instalacao de
+    # verdade (_run_excalibur) e que roda via pkexec, na hora de executar
+    # o excalibur real. Ver comentario em _run_excalibur.
+    ExcaliburApp().run(sys.argv)

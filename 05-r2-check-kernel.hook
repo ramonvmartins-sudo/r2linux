@@ -1,0 +1,11 @@
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = linux
+
+[Action]
+Description = Checking the R2 Linux boot partition...
+When = PreTransaction
+Exec = /usr/local/sbin/r2-sync-kernel --check
+AbortOnFail

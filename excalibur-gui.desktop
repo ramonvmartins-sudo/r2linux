@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Instalador do R2 Linux
+Comment=Particiona o disco e instala o R2 Linux
+Exec=/usr/local/sbin/excalibur-gui
+Icon=distributor-logo
+Terminal=false
+Categories=System;
+NoDisplay=false

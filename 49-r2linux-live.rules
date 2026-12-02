@@ -1,0 +1,13 @@
+// R2 Linux: o usuario "live" da sessao ao vivo nao tem senha nenhuma (criado
+// de proposito sem senha, com sudo NOPASSWD -- ver excalibur/r2linux-live).
+// polkit e um sistema de autorizacao separado do sudoers, entao o NOPASSWD
+// do sudo nao vale pra ele -- sem essa regra, qualquer pkexec (usado pelo
+// excalibur-gui/surface-gui) trava esperando uma senha que esse usuario
+// nunca vai ter como digitar. Essa regra so vale pro usuario "live" --
+// ele e removido do sistema instalado durante a instalacao (excalibur),
+// entao nao sobra nenhum acesso sem senha no sistema real depois.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "live") {
+        return polkit.Result.YES;
+    }
+});

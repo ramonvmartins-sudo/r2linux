@@ -1,0 +1,121 @@
+#!/bin/bash
+# r2-sync-kernel: mantem em dia a copia do kernel que o R2 usa pra ligar.
+#
+# Quando o R2 divide a particao EFI (ESP) com outro sistema, o boot usa
+# EFI/r2linux/{vmlinuz-linux,initramfs-linux.img}, e nao os arquivos de /boot
+# que o pacman atualiza. Sem esta copia em dia, o kernel antigo liga sem achar
+# os modulos dele (o pacman ja apagou) e o sistema fica sem drivers.
+#
+# So escreve dentro de EFI/r2linux. Nunca mexe no bootloader, nas entradas de
+# boot nem em arquivos de outro sistema. Se a ESP e so do R2 (montada em
+# /boot), nao ha copia separada e este programa nao faz nada.
+#
+#   r2-sync-kernel --check    antes de atualizar: a ESP esta pronta?
+#   r2-sync-kernel            atualiza a copia (guarda a anterior em *.prev)
+#   r2-sync-kernel --status   a copia esta igual a /boot?
+set -uo pipefail
+export LC_ALL=C
+
+ESP=/boot/efi
+DEST="$ESP/EFI/r2linux"
+FILES=(vmlinuz-linux initramfs-linux.img)
+
+fail() { echo "r2-sync-kernel: ERRO: $*" >&2; exit 1; }
+
+fstab_source() {
+  [ -f /etc/fstab ] || return 0
+  awk -v m="$ESP" '$1 !~ /^#/ && $2 == m {print $1; exit}' /etc/fstab
+}
+
+require_esp() {
+  local want="$1" src
+  mountpoint -q "$ESP" || fail "$ESP nao esta montado. Rode: sudo mount $ESP"
+  [ "$(findmnt -nro FSTYPE -M "$ESP")" = "vfat" ] || fail "$ESP nao e uma particao EFI (vfat)."
+  # confere que e a particao certa, e nao outra montada no mesmo lugar
+  if [[ "$want" == UUID=* ]]; then
+    src=$(findmnt -nro SOURCE -M "$ESP")
+    [ "$(blkid -s UUID -o value "$src")" = "${want#UUID=}" ] || fail "a particao em $ESP nao e a do /etc/fstab."
+  fi
+  [ -d "$DEST" ] || fail "nao achei $DEST."
+  grep -qsE '^linux[[:space:]]+/EFI/r2linux/vmlinuz-linux[[:space:]]*$' "$ESP/loader/entries/r2linux.conf" \
+    || fail "a entrada de boot do R2 nao usa EFI/r2linux. Nao vou mexer."
+}
+
+size_of() { stat -c %s "$@" 2>/dev/null | awk '{s += $1} END {print s + 0}'; }
+free_bytes() { df --output=avail -B1 "$ESP" | tail -n1 | tr -d ' '; }
+
+in_sync() {
+  local f
+  for f in "${FILES[@]}"; do cmp -s "/boot/$f" "$DEST/$f" || return 1; done
+}
+
+# o kernel e o initramfs de /boot tem que ser da versao instalada
+check_source() {
+  local f krel="" listing
+  for f in /usr/lib/modules/*/pkgbase; do
+    if [ -f "$f" ] && [ "$(cat "$f")" = "linux" ] && [ -f "${f%/pkgbase}/vmlinuz" ]; then
+      [ -z "$krel" ] || fail "achei mais de uma versao do kernel linux."
+      krel=$(basename "${f%/pkgbase}")
+    fi
+  done
+  [ -n "$krel" ] || fail "nao achei o kernel instalado."
+  cmp -s "/usr/lib/modules/$krel/vmlinuz" /boot/vmlinuz-linux || fail "/boot/vmlinuz-linux nao e o kernel $krel."
+  listing=$(lsinitcpio /boot/initramfs-linux.img) || fail "nao consegui ler o initramfs."
+  grep -qF "lib/modules/$krel/" <<< "$listing" || fail "o initramfs nao e do kernel $krel."
+}
+
+do_check() {
+  local need have
+  need=$(( $(size_of "${FILES[@]/#//boot/}") * 12 / 10 + 16777216 ))
+  have=$(( $(free_bytes) + $(size_of "$DEST"/*.prev) ))
+  [ "$have" -ge "$need" ] || fail "falta espaco em $ESP (precisa de $((need / 1048576)) MiB). Nada foi atualizado."
+}
+
+do_sync() {
+  local f need
+  check_source
+  if in_sync; then echo "r2-sync-kernel: a copia do kernel ja esta em dia."; return 0; fi
+
+  trap 'rm -f "$DEST"/*.new' EXIT
+  need=$(( $(size_of "${FILES[@]/#//boot/}") + 8388608 ))
+  # sem espaco pra tres copias: abre mao da .prev antiga (a atual vira .prev)
+  if [ "$(free_bytes)" -lt "$need" ]; then
+    for f in "${FILES[@]}"; do rm -f "$DEST/$f.prev"; done
+    sync -f "$DEST"
+  fi
+  [ "$(free_bytes)" -ge "$need" ] || fail "falta espaco em $ESP. A copia antiga continua la."
+
+  # grava e confere tudo com outro nome antes de trocar
+  for f in "${FILES[@]}"; do
+    cp "/boot/$f" "$DEST/$f.new" || fail "nao consegui copiar $f. A copia antiga continua la."
+  done
+  sync -f "$DEST"
+  for f in "${FILES[@]}"; do
+    cmp -s "/boot/$f" "$DEST/$f.new" || fail "$f foi gravado com erro. A copia antiga continua la."
+  done
+
+  for f in "${FILES[@]}"; do
+    [ ! -e "$DEST/$f" ] || mv -f "$DEST/$f" "$DEST/$f.prev" || fail "nao consegui guardar a copia anterior de $f."
+    mv -f "$DEST/$f.new" "$DEST/$f" || fail "nao consegui trocar $f (a anterior esta em $f.prev)."
+  done
+  sync -f "$DEST"
+  in_sync || fail "a copia final nao confere."
+  echo "r2-sync-kernel: copia do kernel atualizada em $DEST (a anterior ficou em *.prev)."
+}
+
+source_spec=$(fstab_source)
+if [ -z "$source_spec" ]; then
+  exit 0  # ESP so do R2, ou ambiente live: nao ha copia separada
+fi
+
+case "${1:-}" in
+  --check)  require_esp "$source_spec"; do_check ;;
+  --status) require_esp "$source_spec"; in_sync || fail "a copia do kernel esta desatualizada." ;;
+  "")
+    if ! (require_esp "$source_spec" && do_sync); then
+      echo "r2-sync-kernel: a copia usada pra ligar o R2 pode estar desatualizada." >&2
+      echo "r2-sync-kernel: NAO REINICIE antes de corrigir e rodar: sudo r2-sync-kernel" >&2
+      exit 1
+    fi ;;
+  *) fail "uso: r2-sync-kernel [--check|--status]" ;;
+esac

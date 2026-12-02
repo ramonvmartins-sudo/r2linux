@@ -1,0 +1,7 @@
+# preset dedicado pra gerar o initramfs do AMBIENTE LIVE da ISO -- nunca
+# usado pelo boot normal do sistema instalado (esse continua com
+# /etc/mkinitcpio.d/linux.preset / HOOKS systemd, intocado).
+ALL_kver="/boot/vmlinuz-linux"
+PRESETS=('default')
+default_config="/etc/mkinitcpio-r2live.conf"
+default_image="/root/r2live-build/initramfs-r2live.img"

@@ -1,0 +1,496 @@
+#!/bin/bash
+# excalibur: instalador de terminal do R2 Linux.
+#
+# Existe porque o Calamares usa "mount -o loop" pra remontar o squashfs
+# durante a instalacao, e o ambiente live (initramfs customizado baseado
+# em mkinitcpio-archiso) so consegue sustentar UM loop device funcional
+# (o que o proprio boot ja usa pro squashfs original) -- qualquer segundo
+# loop device falha com "failed to set up loop device", travando o
+# unpackfs do Calamares.
+#
+# Tambem NAO depende de /run/archiso/bootmnt (o .sfs original) continuar
+# acessivel -- isso se mostrou nao-deterministico na pratica (some as
+# vezes poucos segundos apos o boot, outras vezes demora minutos, mesmo
+# em testes identicos). Em vez disso, copia a propria raiz do sistema
+# que ja esta rodando ao vivo (via tar, preservando dono/permissoes/
+# xattrs/ACLs) -- e o mesmo conteudo, sempre garantido presente porque
+# e literalmente o que esta em uso nesse exato momento.
+set -euo pipefail
+
+TARGET=/mnt/excalibur-target
+
+msg() { printf '\n==> %s\n' "$1"; }
+die() { printf '\nERRO: %s\n' "$1" >&2; exit 1; }
+
+# ext2/ext3/ext4 vem de brinde no e2fsprogs (ja compilado) -- outros
+# filesystems (btrfs, xfs) ficam pra uma proxima versao, exigem compilar
+# um pacote novo (e checar suporte no kernel) que ainda nao existe aqui.
+ask_fs_type() {
+    local label="$1" reply
+    read -rp "Filesystem pra $label [ext4 (padrao)/ext3/ext2]: " reply
+    case "$reply" in
+        ""|ext4) echo "ext4" ;;
+        ext3) echo "ext3" ;;
+        ext2) echo "ext2" ;;
+        *) die "filesystem '$reply' nao suportado -- so ext2/ext3/ext4 por enquanto" ;;
+    esac
+}
+
+[ "$(id -u)" -eq 0 ] || die "roda como root (sudo excalibur)"
+
+cat << 'EOF'
+  ____          _ _ _
+ | ____|_  _____ __ _| (_) |__  _   _ _ __
+ |  _| \ \/ / __/ _` | | | '_ \| | | | '__|
+ | |___ >  < (_| (_| | | | |_) | |_| | |
+ |_____/_/\_\___\__,_|_|_|_.__/ \__,_|_|
+
+ instalador de terminal do R2 Linux
+EOF
+
+# --- 2. escolher o disco de destino ---
+msg "Discos disponiveis:"
+lsblk -d -o NAME,SIZE,MODEL,TYPE | grep -E 'disk$'
+echo
+read -rp "Disco de destino (ex: sda, nvme0n1, SEM /dev/): " diskname
+disk="/dev/${diskname}"
+[ -b "$disk" ] || die "'$disk' nao existe ou nao e um disco"
+
+# BUG REAL encontrado 2026-11-08 (testando a ponte excalibur-gui->excalibur
+# contra um disco de loop): lista hardcoded de nomes (nvme/mmcblk) nao cobria
+# "loop0" nem qualquer outro tipo de device parecido. Regra real do kernel:
+# qualquer nome de disco terminado em DIGITO precisa do separador "p" antes
+# do numero da particao (nvme0n1p1, mmcblk0p1, loop0p1) -- sda/vda nao
+# terminam em digito, entao vao direto (sda1). Checar o ultimo caractere
+# em vez de uma lista de nomes cobre qualquer convencao futura tambem.
+if [[ "$diskname" =~ [0-9]$ ]]; then
+    partsuffix="p"
+else
+    partsuffix=""
+fi
+
+part_home=""
+home_mode="none"
+home_keep_data="n"
+encrypt_root="n"
+encrypt_home="n"
+esp_mode="new"
+install_bootloader="s"
+reuse_user=""
+reuse_uid=""
+reuse_gid=""
+
+# --- 3. particionamento: automatico ou guiado (estilo archinstall) ---
+echo
+echo "Como particionar $disk?"
+echo "  1) Layout automatico -- apaga o disco inteiro (ESP 1GiB + raiz com o resto)"
+echo "  2) Particionamento guiado -- voce escolhe os tamanhos, /home opcional (nova ou reaproveitando uma particao existente)"
+read -rp "Escolha [1/2]: " partmode
+
+case "$partmode" in
+    1)
+        echo
+        echo "!! TUDO em $disk sera apagado, sem volta. !!"
+        read -rp "Digite exatamente APAGAR para confirmar: " confirm
+        [ "$confirm" = "APAGAR" ] || die "cancelado."
+
+        read -rp "Criptografar a particao raiz com LUKS? [s/N]: " e1
+        [[ "$e1" =~ ^[sS] ]] && encrypt_root="s"
+
+        fs_root="$(ask_fs_type "a raiz /")"
+
+        part_esp="${disk}${partsuffix}1"
+        part_root_raw="${disk}${partsuffix}2"
+
+        msg "Particionando $disk..."
+        umount -R "$TARGET" 2>/dev/null || true
+        sfdisk "$disk" << EOF2
+label: gpt
+size=1GiB, type=uefi, name="ESP"
+type=linux, name="root"
+EOF2
+        partprobe "$disk" 2>/dev/null || true
+        udevadm settle
+
+        msg "Formatando..."
+        mkfs.vfat -F32 -n R2EFI "$part_esp"
+
+        if [ "$encrypt_root" = "s" ]; then
+            msg "Defina a senha de criptografia da raiz (LUKS):"
+            cryptsetup luksFormat --type luks2 "$part_root_raw"
+            msg "Digite a senha de novo pra abrir e formatar:"
+            cryptsetup open --allow-discards "$part_root_raw" cryptroot
+            part_root="/dev/mapper/cryptroot"
+        else
+            part_root="$part_root_raw"
+        fi
+        mkfs -t "$fs_root" -F -L r2root "$part_root"
+        ;;
+    2)
+        msg "Particoes atuais em $disk:"
+        lsblk "$disk"
+        echo
+        msg "Espaco livre (nao particionado) em $disk:"
+        sfdisk -F "$disk" || echo "  (nenhum espaco livre detectado, ou disco sem tabela de particao ainda)"
+        echo
+
+        read -rp "Tamanho da particao raiz / (ex: 30G, ou 'resto' pra usar toda a sobra): " root_size_in
+        [ -n "$root_size_in" ] || die "tamanho da raiz nao pode ser vazio"
+
+        read -rp "Criptografar a particao raiz com LUKS? [s/N]: " e1
+        [[ "$e1" =~ ^[sS] ]] && encrypt_root="s"
+
+        fs_root="$(ask_fs_type "a raiz /")"
+
+        read -rp "Quer uma particao /home separada? [s/N]: " want_home
+        if [[ "$want_home" =~ ^[sS] ]]; then
+            read -rp "Reaproveitar uma particao JA EXISTENTE como /home, ou criar uma NOVA? [existente/nova]: " home_choice
+            if [[ "$home_choice" =~ ^[eE] ]]; then
+                home_mode="existing"
+                echo
+                lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS
+                echo
+                read -rp "Particao existente pra usar como /home (ex: sdb3, SEM /dev/): " p
+                part_home="/dev/${p}"
+                [ -b "$part_home" ] || die "'$part_home' nao existe"
+
+                echo
+                echo "$part_home vai virar /home do sistema novo."
+                read -rp "Formatar (APAGA todo o conteudo atual) ou manter os dados existentes? [formatar/manter]: " home_fmt
+                if [[ "$home_fmt" =~ ^[fF] ]]; then
+                    read -rp "Confirma -- vai APAGAR todo o conteudo de $part_home. Digite APAGAR: " c2
+                    [ "$c2" = "APAGAR" ] || die "cancelado."
+                    fs_home="$(ask_fs_type "o /home")"
+                    mkfs -t "$fs_home" -F -L r2home "$part_home"
+                else
+                    home_keep_data="s"
+                    msg "Mantendo o conteudo atual de $part_home -- so vai ser montado em /home. Depois de montar, vou perguntar se quer reaproveitar o usuario dono dos dados tambem."
+                fi
+                # particao ja existente, com ou sem dados -- nao da pra
+                # criptografar em cima sem apagar, entao nao e oferecido aqui.
+            else
+                home_mode="new"
+                read -rp "Tamanho da particao /home nova (ex: 50G, ou 'resto'): " home_size_in
+                [ -n "$home_size_in" ] || die "tamanho do /home nao pode ser vazio"
+                [ "$root_size_in" = "resto" ] && [ "$home_size_in" = "resto" ] && \
+                    die "raiz e /home nao podem os dois usar 'resto' -- de um tamanho fixo pra pelo menos um dos dois"
+                read -rp "Criptografar a particao /home com LUKS? [s/N]: " e2
+                [[ "$e2" =~ ^[sS] ]] && encrypt_home="s"
+                fs_home="$(ask_fs_type "o /home novo")"
+            fi
+        fi
+
+        echo
+        echo "Particao EFI (ESP) pro boot:"
+        echo "  1) Nova (cria uma ESP de 1GiB)"
+        echo "  2) Reaproveitar uma ESP ja existente (dual-boot -- outra distro no mesmo disco ou em outro)"
+        read -rp "Escolha [1/2]: " esp_choice
+        if [ "$esp_choice" = "2" ]; then
+            esp_mode="existing"
+            install_bootloader="n"
+            echo
+            lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTTYPENAME,MOUNTPOINTS
+            echo
+            read -rp "Particao da ESP existente (ex: sda1, SEM /dev/): " p
+            part_esp="/dev/${p}"
+            [ -b "$part_esp" ] || die "'$part_esp' nao existe"
+            msg "Vou SO preparar o kernel/initramfs e uma entrada de boot em $part_esp -- sem reinstalar o bootloader que ja esta la."
+        else
+            esp_mode="new"
+            read -rp "Instalar o bootloader agora (systemd-boot)? [S/n]: " ib
+            [[ "$ib" =~ ^[nN] ]] && install_bootloader="n"
+        fi
+
+        msg "Criando particoes em $disk (preservando o que ja existe no disco)..."
+        umount -R "$TARGET" 2>/dev/null || true
+        sfdisk -d "$disk" > /dev/null 2>&1 || printf 'label: gpt\n' | sfdisk "$disk"
+
+        spec=""
+        n_new=0
+        if [ "$esp_mode" = "new" ]; then
+            spec='size=1GiB, type=uefi, name="ESP"'
+            n_new=$((n_new + 1))
+        fi
+        if [ "$root_size_in" = "resto" ]; then
+            spec="${spec}"$'\n''type=linux, name="root"'
+        else
+            spec="${spec}"$'\n'"size=${root_size_in}, type=linux, name=\"root\""
+        fi
+        n_new=$((n_new + 1))
+        if [ "$home_mode" = "new" ]; then
+            if [ "$home_size_in" = "resto" ]; then
+                spec="${spec}"$'\n''type=linux, name="home"'
+            else
+                spec="${spec}"$'\n'"size=${home_size_in}, type=linux, name=\"home\""
+            fi
+            n_new=$((n_new + 1))
+        fi
+
+        printf '%s\n' "$spec" | sfdisk --append "$disk"
+        partprobe "$disk" 2>/dev/null || true
+        udevadm settle
+
+        mapfile -t newparts < <(sfdisk -d "$disk" | grep -E '^/dev/' | awk '{print $1}' | tail -n "$n_new")
+        idx=0
+        if [ "$esp_mode" = "new" ]; then
+            part_esp="${newparts[$idx]}"
+            idx=$((idx + 1))
+        fi
+        part_root_raw="${newparts[$idx]}"
+        idx=$((idx + 1))
+        [ "$home_mode" = "new" ] && part_home_raw="${newparts[$idx]}"
+
+        msg "Formatando as particoes novas..."
+        [ "$esp_mode" = "new" ] && mkfs.vfat -F32 -n R2EFI "$part_esp"
+
+        if [ "$encrypt_root" = "s" ]; then
+            msg "Defina a senha de criptografia da raiz (LUKS):"
+            cryptsetup luksFormat --type luks2 "$part_root_raw"
+            msg "Digite a senha de novo pra abrir e formatar:"
+            cryptsetup open --allow-discards "$part_root_raw" cryptroot
+            part_root="/dev/mapper/cryptroot"
+        else
+            part_root="$part_root_raw"
+        fi
+        mkfs -t "$fs_root" -F -L r2root "$part_root"
+
+        if [ "$home_mode" = "new" ]; then
+            if [ "$encrypt_home" = "s" ]; then
+                msg "Defina a senha de criptografia do /home (LUKS):"
+                cryptsetup luksFormat --type luks2 "$part_home_raw"
+                msg "Digite a senha de novo pra abrir e formatar:"
+                cryptsetup open --allow-discards "$part_home_raw" crypthome
+                part_home="/dev/mapper/crypthome"
+            else
+                part_home="$part_home_raw"
+            fi
+            mkfs -t "$fs_home" -F -L r2home "$part_home"
+        fi
+        ;;
+    *)
+        die "opcao invalida"
+        ;;
+esac
+
+# --- 4. montar ---
+# ESP nova (dona exclusiva, caso padrao de boot unico): monta direto em
+# /boot, kernel/initramfs ficam na raiz da propria ESP -- layout de
+# sempre, ja testado.
+# ESP existente (dual-boot, compartilhada com outro SO/bootloader): NAO
+# monta em /boot direto -- /boot fica uma pasta normal na raiz nova (onde
+# o mkinitcpio escreve o kernel/initramfs sem disputar nada com o outro
+# SO), e a ESP de verdade vai em /boot/efi; o kernel/initramfs sao
+# copiados pra uma subpasta propria (EFI/r2linux) depois de gerados, pra
+# nunca sobrescrever nada do outro SO que ja mora na raiz dessa ESP.
+msg "Montando..."
+mkdir -p "$TARGET"
+mount "$part_root" "$TARGET"
+mkdir -p "$TARGET/boot"
+if [ "$esp_mode" = "existing" ]; then
+    mkdir -p "$TARGET/boot/efi"
+    mount "$part_esp" "$TARGET/boot/efi"
+else
+    mount "$part_esp" "$TARGET/boot"
+fi
+if [ -n "$part_home" ]; then
+    mkdir -p "$TARGET/home"
+    mount "$part_home" "$TARGET/home"
+fi
+
+# BUG REAL (incidente 2026-11-08/09, ver feedback_nao_tocar_bootloader_host):
+# reaproveitar a particao /home sem reaproveitar o USUARIO dono dos dados
+# deixa os arquivos antigos orfaos (dono passa a ser um UID que nao existe
+# mais no sistema novo) -- e o proprio userdel/useradd do passo 8 criava
+# um usuario novo com UID diferente, o que no caso real apagou a conta
+# antiga junto. Aqui a gente detecta as pastas que ja existem em /home
+# (uma por usuario antigo) e oferece pra criar o usuario novo com o MESMO
+# UID/GID de uma delas, em vez de um UID novo desencontrado dos arquivos.
+if [ "$home_keep_data" = "s" ]; then
+    mapfile -t home_candidates < <(find "$TARGET/home" -mindepth 1 -maxdepth 1 -type d ! -name lost+found -printf '%f\n' | sort)
+    if [ "${#home_candidates[@]}" -gt 0 ]; then
+        msg "Pastas encontradas em $part_home (dados de usuarios antigos):"
+        for d in "${home_candidates[@]}"; do
+            # sem "du -sh" de proposito -- numa /home real com anos de uso
+            # (centenas de GB) isso demoraria minutos so pra montar essa
+            # lista, parecendo um travamento.
+            d_uid="$(stat -c %u "$TARGET/home/$d")"
+            d_gid="$(stat -c %g "$TARGET/home/$d")"
+            printf '  %s  (UID %s, GID %s)\n' "$d" "$d_uid" "$d_gid"
+        done
+        echo
+        read -rp "Reaproveitar o usuario dono de uma dessas pastas (digite o nome exato) ou ENTER pra criar um usuario novo sem vinculo com elas: " reuse_choice
+        if [ -n "$reuse_choice" ]; then
+            [ -d "$TARGET/home/$reuse_choice" ] || die "'$reuse_choice' nao esta na lista acima"
+            reuse_user="$reuse_choice"
+            reuse_uid="$(stat -c %u "$TARGET/home/$reuse_user")"
+            reuse_gid="$(stat -c %g "$TARGET/home/$reuse_user")"
+        fi
+    fi
+fi
+
+# --- 5. copiar o sistema (raiz ao vivo, sem precisar do .sfs original) ---
+# tar sai com status 1 so por causa de avisos inofensivos (ACLs no FAT32
+# do /boot, sockets do runtime, "/sys muda enquanto le") -- nao sao erro
+# de verdade, entao desarma "set -e" so pra esse comando e checa os dois
+# lados do pipe manualmente (so aborta se algum dos dois der >1).
+msg "Copiando o sistema (tar, pode levar alguns minutos)..."
+set +eu
+tar -C / --one-file-system --numeric-owner --xattrs --acls \
+    --exclude="./proc/*" --exclude="./sys/*" --exclude="./dev/*" \
+    --exclude="./run/*" --exclude="./tmp/*" --exclude="./mnt/*" \
+    --exclude="./media/*" \
+    -cpf - . | tar -C "$TARGET" --numeric-owner --xattrs --acls -xpf -
+tar_statuses=("${PIPESTATUS[@]}")
+set -eu
+for s in "${tar_statuses[@]}"; do
+    [ "$s" -le 1 ] || die "tar falhou de verdade, codigo $s"
+done
+
+# --- 5b. swap (swapfile, calculado e ativado sozinho, nos dois modos de
+# particionamento) -- sempre em arquivo na raiz, nunca particao dedicada:
+# funciona igual com raiz nova ou /home reaproveitado, e com ou sem LUKS
+# (o swapfile fica dentro do container ja desbloqueado, protegido junto).
+# Precisa ficar ANTES do genfstab (abaixo) -- e assim que genfstab detecta
+# swap ativo e escreve a linha certa no fstab sozinho, sem precisar editar
+# o arquivo na mao depois.
+msg "Calculando e criando o swapfile..."
+ram_kb="$(awk '/MemTotal/{print $2}' /proc/meminfo)"
+ram_mb=$((ram_kb / 1024))
+if [ "$ram_mb" -lt 2048 ]; then
+    swap_mb=$((ram_mb * 2))
+elif [ "$ram_mb" -le 8192 ]; then
+    swap_mb="$ram_mb"
+else
+    swap_mb=8192
+fi
+# nunca usar mais da metade do espaco livre real (pos-copia do sistema) --
+# evita encher o disco num alvo pequeno so por causa do swap.
+avail_mb=$(($(df --output=avail -k "$TARGET" | tail -n1) / 1024))
+max_swap_mb=$((avail_mb / 2))
+[ "$swap_mb" -gt "$max_swap_mb" ] && swap_mb="$max_swap_mb"
+
+if [ "$swap_mb" -ge 256 ]; then
+    if ! fallocate -l "${swap_mb}M" "$TARGET/swapfile" 2>/dev/null; then
+        dd if=/dev/zero of="$TARGET/swapfile" bs=1M count="$swap_mb" status=none
+    fi
+    chmod 600 "$TARGET/swapfile"
+    mkswap "$TARGET/swapfile" > /dev/null
+    swapon "$TARGET/swapfile"
+    msg "Swapfile de ${swap_mb}MiB ativado (RAM detectada: ${ram_mb}MiB)."
+else
+    msg "Pouco espaco livre em disco -- pulando criacao de swapfile."
+fi
+
+# --- 6. fstab ---
+msg "Gerando fstab..."
+mkdir -p "$TARGET/etc"
+genfstab -U "$TARGET" > "$TARGET/etc/fstab"
+
+# --- 7. limpar usuarios da sessao live ---
+# BUG REAL (achado em 2026-11-14, testado pelo usuario numa VM propria):
+# essas sao as contas de andaime da ISO ao vivo (live = autologin, r2liveuser
+# = ex-"ramon", travada desde 2026-11-06 pra nao expor a senha pessoal do
+# usuario numa instalacao de terceiros). O "-r" do userdel apaga a home pelo
+# caminho que esta em /etc/passwd -- e nesse ponto /home ja pode estar
+# montado numa particao REAPROVEITADA. Se o usuario reaproveitado tiver o
+# MESMO NOME de uma dessas contas de andaime (ex: reaproveitar "ramon" era
+# literalmente o nome dessa conta antes do rename pra r2liveuser), o userdel
+# apaga os dados reais que deviam ser preservados -- exatamente a classe do
+# incidente de 2026-11-08/09, so que por um caminho de codigo diferente
+# (esse passo de limpeza, nao a logica de reaproveitamento em si). Por isso,
+# nunca apagar um nome que coincide com o usuario que acabou de ser
+# escolhido pra reaproveitar.
+msg "Removendo usuarios da sessao live (live, r2liveuser)..."
+for liveacct in live r2liveuser; do
+    if [ -n "$reuse_user" ] && [ "$liveacct" = "$reuse_user" ]; then
+        msg "Pulando remocao de '$liveacct' -- e o mesmo nome do usuario reaproveitado."
+        continue
+    fi
+    arch-chroot "$TARGET" userdel -r "$liveacct" 2>/dev/null || true
+    rm -f "$TARGET/etc/sudoers.d/$liveacct" 2>/dev/null || true
+done
+
+# --- 8. usuario, senha, senha do root ---
+echo
+if [ -n "$reuse_user" ]; then
+    newuser="$reuse_user"
+    msg "Reaproveitando o usuario '$newuser' (UID $reuse_uid, GID $reuse_gid) dono dos dados existentes em /home -- sem criar pasta nova, sem trocar o dono dos arquivos."
+    existing_group="$(arch-chroot "$TARGET" getent group "$reuse_gid" | cut -d: -f1)" || true
+    if [ -z "$existing_group" ]; then
+        arch-chroot "$TARGET" groupadd -g "$reuse_gid" "$newuser"
+        existing_group="$newuser"
+    fi
+    arch-chroot "$TARGET" useradd -u "$reuse_uid" -g "$existing_group" -G wheel,network,audio,input,video -s /bin/bash -M "$newuser"
+else
+    read -rp "Nome de usuario pro sistema instalado: " newuser
+    arch-chroot "$TARGET" useradd -m -G wheel,network,audio,input,video -s /bin/bash "$newuser"
+fi
+echo "Senha de $newuser:"
+arch-chroot "$TARGET" passwd "$newuser"
+sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' "$TARGET/etc/sudoers"
+
+echo "Senha do root:"
+arch-chroot "$TARGET" passwd root
+
+echo "r2linux" > "$TARGET/etc/hostname"
+
+# --- 9. machine-id, relogio ---
+msg "Configurando machine-id e relogio..."
+rm -f "$TARGET/etc/machine-id"
+arch-chroot "$TARGET" systemd-machine-id-setup
+arch-chroot "$TARGET" hwclock --systohc
+
+# --- 10. initramfs pro hardware real de destino ---
+if [ "$encrypt_root" = "s" ] || [ "$encrypt_home" = "s" ]; then
+    msg "Adicionando o hook 'encrypt' do mkinitcpio (necessario pra desbloquear o LUKS no boot)..."
+    if ! grep -q '\bencrypt\b' "$TARGET/etc/mkinitcpio.conf"; then
+        sed -i 's/\bfilesystems\b/encrypt filesystems/' "$TARGET/etc/mkinitcpio.conf"
+    fi
+fi
+msg "Gerando initramfs pro hardware de destino..."
+arch-chroot "$TARGET" mkinitcpio -p linux
+
+# --- 11. bootloader (systemd-boot, nunca GRUB) ---
+if [ "$encrypt_root" = "s" ]; then
+    luks_uuid="$(blkid -s UUID -o value "$part_root_raw")"
+    root_cmdline="cryptdevice=UUID=${luks_uuid}:cryptroot root=/dev/mapper/cryptroot"
+else
+    root_uuid="$(blkid -s UUID -o value "$part_root")"
+    root_cmdline="root=UUID=${root_uuid}"
+fi
+
+if [ "$install_bootloader" = "s" ]; then
+    msg "Instalando o bootloader..."
+    arch-chroot "$TARGET" bootctl install
+    loader_root="$TARGET/boot"
+    entry_linux="/vmlinuz-linux"
+    entry_initrd="/initramfs-linux.img"
+    cat > "$loader_root/loader/loader.conf" << EOF2
+default r2linux.conf
+timeout 3
+console-mode max
+EOF2
+else
+    msg "Semeando o kernel/initramfs do R2 Linux na ESP existente (sem mexer no bootloader que ja esta la)..."
+    mkdir -p "$TARGET/boot/efi/EFI/r2linux" "$TARGET/boot/efi/loader/entries"
+    cp "$TARGET/boot/vmlinuz-linux" "$TARGET/boot/efi/EFI/r2linux/vmlinuz-linux"
+    cp "$TARGET/boot/initramfs-linux.img" "$TARGET/boot/efi/EFI/r2linux/initramfs-linux.img"
+    loader_root="$TARGET/boot/efi"
+    entry_linux="/EFI/r2linux/vmlinuz-linux"
+    entry_initrd="/EFI/r2linux/initramfs-linux.img"
+fi
+
+mkdir -p "$loader_root/loader/entries"
+cat > "$loader_root/loader/entries/r2linux.conf" << EOF2
+title   R2 Linux
+linux   ${entry_linux}
+initrd  ${entry_initrd}
+options ${root_cmdline} rw quiet
+EOF2
+
+# --- 12. desmontar ---
+msg "Desmontando..."
+swapoff "$TARGET/swapfile" 2>/dev/null || true
+umount -R "$TARGET"
+
+msg "Instalacao concluida. Pode reiniciar e remover a midia de instalacao."

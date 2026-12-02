@@ -1,0 +1,47 @@
+---
+componentName:  r2linux
+
+welcomeStyleCalamares:   false
+welcomeExpandingLogo:    true
+
+windowExpanding:    normal
+windowSize: 900px,580px
+windowPlacement: center
+
+sidebar: widget
+navigation: widget
+
+strings:
+    productName:         "R2 Linux"
+    shortProductName:    R2Linux
+    version:             "12.2-systemd"
+    shortVersion:        "12.2"
+    versionedName:       "R2 Linux 12.2-systemd"
+    shortVersionedName:  "R2Linux 12.2"
+    bootloaderEntryName: "R2 Linux"
+    productUrl:          ""
+    supportUrl:          ""
+    knownIssuesUrl:      ""
+    releaseNotesUrl:     ""
+    donateUrl:           ""
+
+images:
+    productIcon:         "icon.png"
+    productLogo:         "icon.png"
+    productWallpaper:    "wallpaper.png"
+    productWelcome:      "logo.png"
+
+style:
+   SidebarBackground:        "#292F34"
+   SidebarText:              "#E8EAED"
+   SidebarTextCurrent:       "#292F34"
+   SidebarBackgroundCurrent: "#3B6EA5"
+
+# Slideshow baseado em imagem (sem QML -- o Qt deste sistema foi
+# construido sem QtQuick/QtDeclarative de proposito, pra economizar
+# o build de um modulo Qt muito grande que o Calamares nao exige).
+slideshow: [ "wallpaper.png", "logo.png" ]
+
+uploadServer :
+    type :    "none"
+    sizeLimit : -1

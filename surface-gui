@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""
+surface-gui: interface grafica pro gerenciador de pacotes Surface.
+
+Nao reimplementa nenhuma logica de resolucao de dependencia/instalacao --
+so chama o binario real /usr/local/sbin/surface via subprocess e mostra a
+saida ao vivo. Fonte unica da verdade continua sendo o surface.py.
+"""
+import json
+import subprocess
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
+
+REGISTRY_PATH = "/var/lib/surface/registry.json"
+# mesmos valores de USE_OPTIONS_MARK / USE_EXIT_CODE no surface
+USE_OPTIONS_MARK = "@@SURFACE_USE_OPTIONS@@"
+USE_EXIT_CODE = 3
+
+
+def load_registry():
+    try:
+        with open(REGISTRY_PATH) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+class SurfaceWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Surface", default_width=760, default_height=640)
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.view_switcher = Adw.ViewSwitcher(policy=Adw.ViewSwitcherPolicy.WIDE)
+        header.set_title_widget(self.view_switcher)
+        toolbar.add_top_bar(header)
+        self.set_content(toolbar)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        toolbar.set_content(outer)
+
+        self.view_stack = Adw.ViewStack(vexpand=True)
+        self.view_switcher.set_stack(self.view_stack)
+        outer.append(self.view_stack)
+
+        self._build_page_search()
+        self._build_page_installed()
+        self._build_log_panel(outer)
+
+    # ---------- log compartilhado ----------
+
+    def _build_log_panel(self, outer):
+        self.log_expander = Gtk.Expander(label="Log", expanded=True, margin_start=8, margin_end=8, margin_bottom=8)
+        scroller = Gtk.ScrolledWindow(min_content_height=160, max_content_height=220)
+        self.log_view = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.log_buffer = self.log_view.get_buffer()
+        scroller.set_child(self.log_view)
+        self.log_expander.set_child(scroller)
+        outer.append(self.log_expander)
+
+    def _append_log(self, text):
+        end = self.log_buffer.get_end_iter()
+        self.log_buffer.insert(end, text)
+        self.log_view.scroll_to_iter(self.log_buffer.get_end_iter(), 0.0, False, 0, 0)
+        return False
+
+    def _clear_log(self):
+        self.log_buffer.set_text("")
+
+    def _run_surface(self, args, on_done=None):
+        """Roda 'surface <args>' em background, streaming a saida pro log.
+        on_done(returncode) e chamado na thread principal do GTK ao terminar."""
+        self._clear_log()
+        GLib.idle_add(self._append_log, f"$ surface {' '.join(args)}\n\n")
+
+        def worker():
+            use_request = None
+            try:
+                # pkexec so na hora de rodar o comando de verdade -- a janela
+                # em si abre sem precisar de root (ver comentario no __main__).
+                proc = subprocess.Popen(
+                    ["pkexec", "/usr/local/sbin/surface", *args],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, bufsize=1,
+                )
+                for line in proc.stdout:
+                    if line.startswith(USE_OPTIONS_MARK):
+                        use_request = json.loads(line[len(USE_OPTIONS_MARK):])
+                        continue
+                    GLib.idle_add(self._append_log, line)
+                proc.wait()
+                rc = proc.returncode
+            except Exception as exc:  # noqa: BLE001
+                GLib.idle_add(self._append_log, f"\nERRO: {exc}\n")
+                rc = 1
+            if rc == USE_EXIT_CODE and use_request:
+                GLib.idle_add(self._ask_use_options, use_request, args, on_done)
+            elif on_done:
+                GLib.idle_add(on_done, rc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ask_use_options(self, request, args, on_done):
+        """O pacote exige opcoes (USE flags): pergunta e repete o comando
+        com a escolha. Quem calcula, valida e grava e sempre o surface."""
+        options = request["options"]
+        dialog = Adw.AlertDialog(
+            heading="Este programa precisa de uma opção",
+            body=f"{request['atom']} só instala com uma destas mudanças. Escolha uma para o Surface fazer e continuar:\n\n"
+                 + "\n".join(f"{i}) {o['label']}" for i, o in enumerate(options, 1)),
+        )
+        dialog.add_response("cancel", "Cancelar")
+        for i, _option in enumerate(options, 1):
+            dialog.add_response(str(i), "Fazer e continuar" if len(options) == 1 else f"Opção {i}")
+        dialog.set_close_response("cancel")
+        dialog.set_default_response("cancel")
+
+        def on_response(_d, response):
+            if response == "cancel":
+                self._append_log("\nCancelado. Nada foi mudado.\n")
+                if on_done:
+                    on_done(1)
+                return
+            option = options[int(response) - 1]
+            self._run_surface([*args, f"--apply-use={request['atom']}={option['id']}"], on_done=on_done)
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+        return False
+
+    # ---------- pagina: buscar/instalar ----------
+
+    def _build_page_search(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                       margin_top=16, margin_bottom=16, margin_start=16, margin_end=16)
+
+        search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.search_entry = Gtk.Entry(placeholder_text="nome do pacote", hexpand=True)
+        self.search_entry.connect("activate", self._on_search_clicked)
+        search_btn = Gtk.Button(label="Buscar")
+        search_btn.connect("clicked", self._on_search_clicked)
+        search_row.append(self.search_entry)
+        search_row.append(search_btn)
+        box.append(search_row)
+
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        self.results_list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.SINGLE)
+        scroller.set_child(self.results_list)
+        box.append(scroller)
+
+        action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        action_row.set_halign(Gtk.Align.END)
+        install_btn = Gtk.Button(label="Instalar selecionado", css_classes=["suggested-action"])
+        install_btn.connect("clicked", self._on_install_selected)
+        action_row.append(install_btn)
+        box.append(action_row)
+
+        manual_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.manual_entry = Gtk.Entry(placeholder_text="ou digite exato: aur:nome / categoria/nome / nome", hexpand=True)
+        manual_btn = Gtk.Button(label="Instalar")
+        manual_btn.connect("clicked", self._on_install_manual)
+        manual_row.append(self.manual_entry)
+        manual_row.append(manual_btn)
+        box.append(manual_row)
+
+        self.view_stack.add_titled(box, "search", "Buscar / Instalar")
+        self.view_stack.get_page(box).set_icon_name("edit-find-symbolic")
+
+    def _on_search_clicked(self, _btn):
+        term = self.search_entry.get_text().strip()
+        if not term:
+            return
+        self._clear_results()
+        self._run_surface(["search", term], on_done=lambda rc: self._parse_search_results())
+
+    def _clear_results(self):
+        child = self.results_list.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.results_list.remove(child)
+            child = nxt
+
+    def _parse_search_results(self, *_a):
+        start, end = self.log_buffer.get_bounds()
+        text = self.log_buffer.get_text(start, end, False)
+        section = None
+        for line in text.splitlines():
+            if line.startswith("=== Repositorios oficiais"):
+                section = "repo"
+                continue
+            if line.startswith("=== AUR"):
+                section = "aur"
+                continue
+            if line.startswith("=== Gentoo"):
+                section = "gentoo"
+                continue
+            line = line.strip()
+            if not line or line.startswith("(nenhum"):
+                continue
+            if section == "repo" and "/" in line:
+                # "repo/nome (versão) - descrição"
+                repo_name, rest = line.split("/", 1)
+                name = rest.split()[0]
+                row = Adw.ActionRow(title=name, subtitle=f"repositorio oficial ({repo_name}) -- {rest}")
+                row.installable_name = name
+                self.results_list.append(row)
+            elif section == "aur":
+                name = line.split()[0]
+                row = Adw.ActionRow(title=name, subtitle=f"AUR -- {line}")
+                row.installable_name = f"aur:{name}"
+                self.results_list.append(row)
+            elif section == "gentoo":
+                name = line.split()[0]
+                row = Adw.ActionRow(title=name, subtitle=f"Gentoo -- {line}")
+                row.installable_name = name
+                self.results_list.append(row)
+
+    def _on_install_selected(self, _btn):
+        row = self.results_list.get_selected_row()
+        if row is None or not hasattr(row, "installable_name"):
+            self._error("Busque e selecione um pacote da lista primeiro.")
+            return
+        self._run_surface(["install", row.installable_name], on_done=self._after_install)
+
+    def _on_install_manual(self, _btn):
+        name = self.manual_entry.get_text().strip()
+        if not name:
+            return
+        self._run_surface(["install", name], on_done=self._after_install)
+
+    def _after_install(self, rc):
+        self._refresh_installed()
+
+    def _error(self, text):
+        dialog = Adw.AlertDialog(heading="Surface", body=text)
+        dialog.add_response("ok", "OK")
+        dialog.present(self)
+
+    # ---------- pagina: instalados ----------
+
+    def _build_page_installed(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                       margin_top=16, margin_bottom=16, margin_start=16, margin_end=16)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        refresh_btn = Gtk.Button(label="Atualizar lista")
+        refresh_btn.connect("clicked", lambda _b: self._refresh_installed())
+        update_all_btn = Gtk.Button(label="Checar/atualizar tudo", css_classes=["suggested-action"])
+        update_all_btn.connect("clicked", lambda _b: self._run_surface(["update"], on_done=self._after_install))
+        clean_btn = Gtk.Button(label="Limpar cache")
+        clean_btn.connect("clicked", lambda _b: self._run_surface(["clean"]))
+        top_row.append(refresh_btn)
+        top_row.append(update_all_btn)
+        top_row.append(clean_btn)
+        box.append(top_row)
+
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        self.installed_list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.SINGLE)
+        scroller.set_child(self.installed_list)
+        box.append(scroller)
+
+        action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        action_row.set_halign(Gtk.Align.END)
+        update_one_btn = Gtk.Button(label="Atualizar")
+        update_one_btn.connect("clicked", self._on_update_selected)
+        remove_btn = Gtk.Button(label="Remover")
+        remove_btn.connect("clicked", self._on_remove_selected)
+        purge_btn = Gtk.Button(label="Purgar", css_classes=["destructive-action"])
+        purge_btn.connect("clicked", self._on_purge_selected)
+        action_row.append(update_one_btn)
+        action_row.append(remove_btn)
+        action_row.append(purge_btn)
+        box.append(action_row)
+
+        self.view_stack.add_titled(box, "installed", "Instalados")
+        self.view_stack.get_page(box).set_icon_name("view-list-symbolic")
+        self._refresh_installed()
+
+    def _refresh_installed(self, *_a):
+        child = self.installed_list.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.installed_list.remove(child)
+            child = nxt
+        reg = load_registry()
+        for name, info in sorted(reg.items()):
+            row = Adw.ActionRow(title=name, subtitle=f"{info.get('backend','?')} -- {info.get('version','?')} -- {info.get('source','?')}")
+            row.pkgname = name
+            self.installed_list.append(row)
+
+    def _selected_pkgname(self):
+        row = self.installed_list.get_selected_row()
+        if row is None or not hasattr(row, "pkgname"):
+            self._error("Selecione um pacote instalado primeiro.")
+            return None
+        return row.pkgname
+
+    def _on_update_selected(self, _btn):
+        name = self._selected_pkgname()
+        if name:
+            self._run_surface(["update", name], on_done=self._after_install)
+
+    def _on_remove_selected(self, _btn):
+        name = self._selected_pkgname()
+        if name:
+            self._run_surface(["remove", name], on_done=self._after_install)
+
+    def _on_purge_selected(self, _btn):
+        name = self._selected_pkgname()
+        if not name:
+            return
+        dialog = Adw.AlertDialog(heading="Purgar pacote", body=f"Remover {name} e as dependências órfãs? Isso apaga também os arquivos de configuração.")
+        dialog.add_response("cancel", "Cancelar")
+        dialog.add_response("purge", "Purgar")
+        dialog.set_response_appearance("purge", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(_d, response):
+            if response == "purge":
+                self._run_surface(["purge", name], on_done=self._after_install)
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+
+class SurfaceApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="org.r2linux.SurfaceGui")
+
+    def do_activate(self):
+        win = SurfaceWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    import sys
+
+    # a janela abre sempre, sem precisar de root -- so os comandos reais
+    # (_run_surface) rodam via pkexec, na hora de chamar o surface de
+    # verdade. Antes disso, exigir root pra sequer abrir a janela fazia
+    # qualquer falha de pkexec (sem agente de polkit, por exemplo) matar o
+    # processo antes de desenhar qualquer coisa -- bug real, "a GUI nao
+    # abre" sem nenhuma mensagem visivel.
+    SurfaceApp().run(sys.argv)

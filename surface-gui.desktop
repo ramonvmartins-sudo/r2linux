@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Surface
+Comment=Gerenciador de pacotes do R2 Linux (pacman + AUR + Gentoo)
+Exec=/usr/local/sbin/surface-gui
+Icon=system-software-install
+Terminal=false
+Categories=System;PackageManager;
+NoDisplay=false
