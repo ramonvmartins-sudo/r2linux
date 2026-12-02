@@ -30,6 +30,11 @@ echo "== [2/4] squashfs do sistema completo =="
 #
 # Arvore do Gentoo (~600MB) e distfiles tambem ficam de fora: o Surface
 # baixa a arvore na primeira vez que precisar (ensure_gentoo_tree).
+#
+# Chave do pacman e machine-id nunca vao na ISO: seriam iguais em todas as
+# copias (com a chave privada, alguem poderia assinar pacote falso aceito
+# por toda instalacao). O r2-pacman-init.service gera a chave no boot e o
+# systemd gera o machine-id.
 mksquashfs / "$BUILD/airootfs.sfs" \
   -comp zstd -Xcompression-level 19 -b 1M \
   -wildcards \
@@ -38,6 +43,7 @@ mksquashfs / "$BUILD/airootfs.sfs" \
   -e "root/r2live-build" \
   -e "etc/fstab" \
   -e "var/db/repos/gentoo" "var/cache/distfiles" \
+  -e "etc/pacman.d/gnupg" "etc/machine-id" \
   -noappend
 
 echo "== [3/4] imagem EFI (systemd-boot + loader + kernel + initramfs live) =="

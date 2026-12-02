@@ -1,0 +1,13 @@
+[Unit]
+Description=R2 Linux: gera a chave local do pacman (a ISO sai sem chave)
+ConditionPathExists=!/etc/pacman.d/gnupg/trustdb.gpg
+Before=archlinux-keyring-wkd-sync.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/pacman-key --init
+ExecStart=/usr/bin/pacman-key --populate archlinux
+
+[Install]
+WantedBy=multi-user.target

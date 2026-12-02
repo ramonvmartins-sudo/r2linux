@@ -9,6 +9,8 @@
 #  - documentacao (doc, gtk-doc, man, info, help do GNOME) e idiomas, menos
 #    portugues e ingles. O NoExtract no pacman.conf impede que voltem nas
 #    atualizacoes.
+#  - a senha do root da arvore (o instalador pede uma nova); a chave do
+#    pacman e gerada no boot pelo r2-pacman-init.service.
 # A arvore do Gentoo nao sai daqui: o 59 so a exclui do squashfs, e o
 # Surface baixa na primeira vez que precisar (ensure_gentoo_tree).
 set -euo pipefail
@@ -63,4 +65,8 @@ for d in "$T"/usr/share/help/*; do
 done
 after=$(du -sxm "$T/usr" | cut -f1)
 echo "usr: ${before}M -> ${after}M"
+echo "== extra: root sem senha na ISO, servico da chave do pacman =="
+usermod -R "$T" -p '!' root
+install -Dm644 "$(dirname "$0")/r2-pacman-init.service" "$T/etc/systemd/system/r2-pacman-init.service"
+arch-chroot "$T" systemctl enable r2-pacman-init.service
 echo FIM_SLIM
